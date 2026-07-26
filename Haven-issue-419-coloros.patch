@@ -1,0 +1,279 @@
+diff --git a/lib/src/main/java/org/connectbot/terminal/IndirectScroll.kt b/lib/src/main/java/org/connectbot/terminal/IndirectScroll.kt
+index 9c01703..78994cf 100644
+--- a/lib/src/main/java/org/connectbot/terminal/IndirectScroll.kt
++++ b/lib/src/main/java/org/connectbot/terminal/IndirectScroll.kt
+@@ -29,48 +29,97 @@ import androidx.compose.ui.node.ModifierNodeElement
+  * NB: this depends on Compose UI's indirect-pointer API. Verified present in
+  * 1.11.4 (termlib pins 1.11.x); if a Compose bump changes it, this is the file
+  * to revisit.
++ *
++ * Some Android builds also put a buttonless DOWN/MOVE/UP stream classified as
++ * [MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE] on this channel. The separate
++ * raw interop handler in Terminal covers ColorOS builds that keep that stream
++ * out of the indirect channel; this node handles it here when Compose exposes it.
+  */
+ internal fun Modifier.indirectVerticalScroll(
+     onScrollNotches: (steps: Int, x: Float, y: Float) -> Unit,
+-): Modifier = this then IndirectScrollElement(onScrollNotches)
++    onTwoFingerSwipe: (deltaY: Float, x: Float, y: Float) -> Unit,
++): Modifier = this then IndirectScrollElement(onScrollNotches, onTwoFingerSwipe)
+ 
+ private data class IndirectScrollElement(
+     val onScrollNotches: (Int, Float, Float) -> Unit,
++    val onTwoFingerSwipe: (Float, Float, Float) -> Unit,
+ ) : ModifierNodeElement<IndirectScrollNode>() {
+-    override fun create() = IndirectScrollNode(onScrollNotches)
++    override fun create() = IndirectScrollNode(onScrollNotches, onTwoFingerSwipe)
+     override fun update(node: IndirectScrollNode) {
+         node.onScrollNotches = onScrollNotches
++        node.onTwoFingerSwipe = onTwoFingerSwipe
+     }
+ }
+ 
+ private class IndirectScrollNode(
+     var onScrollNotches: (Int, Float, Float) -> Unit,
++    var onTwoFingerSwipe: (Float, Float, Float) -> Unit,
+ ) : Modifier.Node(), IndirectPointerInputModifierNode {
+ 
+     private val notches = WheelNotchAccumulator()
++    private var lastTwoFingerY: Float? = null
+ 
+     override fun onIndirectPointerEvent(event: IndirectPointerEvent, pass: PointerEventPass) {
+         if (pass != PointerEventPass.Main) return
+         val native = event.nativeEvent
+-        if (native.actionMasked != MotionEvent.ACTION_SCROLL) return
++        if (native.actionMasked == MotionEvent.ACTION_SCROLL) {
++            var axisV = native.getAxisValue(MotionEvent.AXIS_VSCROLL)
++            if (axisV == 0f && android.os.Build.VERSION.SDK_INT >= 34) {
++                // Some touchpad drivers report the generic AXIS_SCROLL (API 34+)
++                // rather than the legacy AXIS_VSCROLL.
++                axisV = native.getAxisValue(MotionEvent.AXIS_SCROLL)
++            }
++            if (axisV == 0f) return
++
++            // Compose flips AXIS_VSCROLL on the way in for the mouse-wheel path, and
++            // WheelNotchAccumulator follows that flipped sign (up/into-history is
++            // negative). We read the raw axis here, so negate to match. (#419)
++            val steps = notches.feed(-axisV)
++            event.changes.forEach { it.consume() }
++            if (steps != 0) onScrollNotches(steps, native.x, native.y)
++            return
++        }
+ 
+-        var axisV = native.getAxisValue(MotionEvent.AXIS_VSCROLL)
+-        if (axisV == 0f && android.os.Build.VERSION.SDK_INT >= 34) {
+-            // Some touchpad drivers report the generic AXIS_SCROLL (API 34+)
+-            // rather than the legacy AXIS_VSCROLL.
+-            axisV = native.getAxisValue(MotionEvent.AXIS_SCROLL)
++        // Some touchpads do not use ACTION_SCROLL. They emit a buttonless
++        // SOURCE_MOUSE DOWN -> MOVE -> UP stream classified by Android as an
++        // official two-finger swipe. Handle it here on Compose versions that
++        // expose that stream through the indirect channel.
++        if (android.os.Build.VERSION.SDK_INT < 29 ||
++            native.classification != MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE
++        ) {
++            return
+         }
+-        if (axisV == 0f) return
+ 
+-        // Compose flips AXIS_VSCROLL on the way in for the mouse-wheel path, and
+-        // WheelNotchAccumulator follows that flipped sign (up/into-history is
+-        // negative). We read the raw axis here, so negate to match. (#419)
+-        val steps = notches.feed(-axisV)
+-        event.changes.forEach { it.consume() }
+-        if (steps != 0) onScrollNotches(steps, native.x, native.y)
++        when (native.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                lastTwoFingerY = native.y
++                event.changes.forEach { it.consume() }
++                // Zero marks a new gesture so the terminal can discard any
++                // sub-threshold wheel remainder from the previous swipe.
++                onTwoFingerSwipe(0f, native.x, native.y)
++            }
++
++            MotionEvent.ACTION_MOVE -> {
++                val previousY = lastTwoFingerY
++                lastTwoFingerY = native.y
++                event.changes.forEach { it.consume() }
++                if (previousY != null) {
++                    val deltaY = native.y - previousY
++                    if (deltaY != 0f) onTwoFingerSwipe(deltaY, native.x, native.y)
++                }
++            }
++
++            MotionEvent.ACTION_UP,
++            MotionEvent.ACTION_CANCEL,
++            -> {
++                lastTwoFingerY = null
++                event.changes.forEach { it.consume() }
++            }
++        }
+     }
+ 
+     override fun onCancelIndirectPointerInput() {
+         notches.reset()
++        lastTwoFingerY = null
+     }
+ }
+diff --git a/lib/src/main/java/org/connectbot/terminal/Terminal.kt b/lib/src/main/java/org/connectbot/terminal/Terminal.kt
+index d3fa3fa..9ed6f6c 100644
+--- a/lib/src/main/java/org/connectbot/terminal/Terminal.kt
++++ b/lib/src/main/java/org/connectbot/terminal/Terminal.kt
+@@ -88,6 +88,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
+ import androidx.compose.ui.input.pointer.PointerEventType
+ import androidx.compose.ui.input.pointer.PointerInputChange
+ import androidx.compose.ui.input.pointer.pointerInput
++import androidx.compose.ui.input.pointer.pointerInteropFilter
+ import androidx.compose.ui.input.pointer.positionChange
+ import androidx.compose.ui.input.pointer.util.VelocityTracker
+ import androidx.compose.ui.input.pointer.util.addPointerInputChange
+@@ -768,6 +769,9 @@ internal fun TerminalWithAccessibility(
+     val maxScroll = remember(screenState.snapshot.scrollback.size, baseCharHeight) {
+         screenState.snapshot.scrollback.size * baseCharHeight
+     }
++    // Mutable holder avoids recomposition for every indirect touchpad MOVE.
++    val indirectSwipeAccumY = remember(terminalEmulator) { floatArrayOf(0f) }
++    val interopTwoFingerLastY = remember(terminalEmulator) { floatArrayOf(Float.NaN) }
+     LaunchedEffect(maxScroll) {
+         scrollOffset.updateBounds(0f, maxScroll)
+     }
+@@ -1368,6 +1372,41 @@ internal fun TerminalWithAccessibility(
+             },
+         )
+ 
++        val handleClassifiedTwoFingerSwipe: (Float, Float, Float) -> Unit = { deltaY, x, y ->
++            if (deltaY == 0f) {
++                indirectSwipeAccumY[0] = 0f
++            } else if (gestureCallback != null) {
++                // Match the ordinary touch-drag path: turn physical travel into
++                // terminal wheel steps for tmux/vim/etc.
++                indirectSwipeAccumY[0] += deltaY
++                while (kotlin.math.abs(indirectSwipeAccumY[0]) >= SCROLL_THRESHOLD_PX) {
++                    val scrollUp = indirectSwipeAccumY[0] > 0
++                    indirectSwipeAccumY[0] +=
++                        if (scrollUp) -SCROLL_THRESHOLD_PX else SCROLL_THRESHOLD_PX
++                    val col = (x / currentCharWidth.value).toInt()
++                        .coerceIn(0, screenState.snapshot.cols - 1)
++                    val row = ((y + keyboardCoveredPx) / currentCharHeight.value).toInt()
++                        .coerceIn(0, screenState.snapshot.rows - 1)
++                    val consumed = gestureCallback.onScroll(col, row, scrollUp)
++                    if (!consumed) {
++                        screenState.scrollBy(if (scrollUp) 1 else -1)
++                        coroutineScope.launch {
++                            scrollOffset.snapTo(
++                                screenState.scrollbackPosition * currentCharHeight.value,
++                            )
++                        }
++                    }
++                }
++            } else {
++                // Local terminal scrollback remains pixel-smooth, exactly like
++                // a direct touch drag.
++                val newOffset = (scrollOffset.value + deltaY).coerceIn(0f, maxScroll)
++                coroutineScope.launch { scrollOffset.snapTo(newOffset) }
++                val lines = (newOffset / currentCharHeight.value).toInt()
++                screenState.scrollBy(lines - screenState.scrollbackPosition)
++            }
++        }
++
+         // Draw terminal content with context menu overlay
+         Box(
+             modifier = (
+@@ -1414,6 +1453,48 @@ internal fun TerminalWithAccessibility(
+                         true
+                     }
+                 }
++                // ColorOS can deliver an official two-finger swipe through the
++                // host View's touch dispatcher while Compose excludes it from
++                // both ordinary pointerInput and the indirect pointer node.
++                // Read that raw stream before Compose re-classifies it.
++                .pointerInteropFilter { native ->
++                    val isTwoFingerSwipe =
++                        android.os.Build.VERSION.SDK_INT >= 29 &&
++                            native.classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE
++                    if (!isTwoFingerSwipe) {
++                        false
++                    } else {
++                        when (native.actionMasked) {
++                            MotionEvent.ACTION_DOWN -> {
++                                interopTwoFingerLastY[0] = native.y
++                                handleClassifiedTwoFingerSwipe(0f, native.x, native.y)
++                                true
++                            }
++
++                            MotionEvent.ACTION_MOVE -> {
++                                val previousY = interopTwoFingerLastY[0]
++                                interopTwoFingerLastY[0] = native.y
++                                if (!previousY.isNaN()) {
++                                    handleClassifiedTwoFingerSwipe(
++                                        native.y - previousY,
++                                        native.x,
++                                        native.y,
++                                    )
++                                }
++                                true
++                            }
++
++                            MotionEvent.ACTION_UP,
++                            MotionEvent.ACTION_CANCEL,
++                            -> {
++                                interopTwoFingerLastY[0] = Float.NaN
++                                true
++                            }
++
++                            else -> false
++                        }
++                    }
++                }
+                 // Hardware mouse wheel. It needs its own handler: a wheel event
+                 // carries no pressed pointer, so the gesture loop below — which
+                 // opens with awaitFirstDown() — never wakes for one, and the
+@@ -1466,26 +1547,31 @@ internal fun TerminalWithAccessibility(
+                 // *indirect* pointer channel, which the wheel pointerInput above
+                 // never sees. Mirror its body so touchpad scroll drives scrollback
+                 // (or forwards to a mouse-tracking app) identically.
+-                .indirectVerticalScroll { steps, x, y ->
+-                    val col = (x / currentCharWidth.value).toInt()
+-                        .coerceIn(0, screenState.snapshot.cols - 1)
+-                    val row = ((y + keyboardCoveredPx) / currentCharHeight.value).toInt()
+-                        .coerceIn(0, screenState.snapshot.rows - 1)
+-                    val scrollUp = steps > 0
+-                    repeat(kotlin.math.abs(steps)) {
+-                        val consumed = gestureCallback?.onScroll(col, row, scrollUp) ?: false
+-                        if (!consumed) {
+-                            screenState.scrollBy(
+-                                if (scrollUp) WHEEL_SCROLLBACK_ROWS else -WHEEL_SCROLLBACK_ROWS,
+-                            )
+-                            coroutineScope.launch {
+-                                scrollOffset.snapTo(
+-                                    screenState.scrollbackPosition * currentCharHeight.value,
++                .indirectVerticalScroll(
++                    onScrollNotches = { steps, x, y ->
++                        val col = (x / currentCharWidth.value).toInt()
++                            .coerceIn(0, screenState.snapshot.cols - 1)
++                        val row = ((y + keyboardCoveredPx) / currentCharHeight.value).toInt()
++                            .coerceIn(0, screenState.snapshot.rows - 1)
++                        val scrollUp = steps > 0
++                        repeat(kotlin.math.abs(steps)) {
++                            val consumed = gestureCallback?.onScroll(col, row, scrollUp) ?: false
++                            if (!consumed) {
++                                screenState.scrollBy(
++                                    if (scrollUp) WHEEL_SCROLLBACK_ROWS else -WHEEL_SCROLLBACK_ROWS,
+                                 )
++                                coroutineScope.launch {
++                                    scrollOffset.snapTo(
++                                        screenState.scrollbackPosition * currentCharHeight.value,
++                                    )
++                                }
+                             }
+                         }
+-                    }
+-                }
++                    },
++                    onTwoFingerSwipe = { deltaY, x, y ->
++                        handleClassifiedTwoFingerSwipe(deltaY, x, y)
++                    },
++                )
+                 .pointerInput(terminalEmulator, gestureCallback) {
+                     // Shadow the composition-scope metrics with fresh State reads:
+                     // this block's closure outlives any pinch-zoom font change.
